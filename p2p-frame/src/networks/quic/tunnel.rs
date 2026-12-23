@@ -87,7 +87,7 @@ mod tests {
 
     #[cfg(feature = "x509")]
     mod control_failure_tests {
-        include!("tests/control_failure_tests.rs");
+        include!("../../../tests/networks/quic/control_failure_tests.rs");
     }
 
     #[test]

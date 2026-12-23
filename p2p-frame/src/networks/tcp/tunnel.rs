@@ -472,7 +472,7 @@ const REVERSE_OPEN_TEST_RESPONSE_PAUSE: u8 = 1;
 #[cfg(test)]
 const REVERSE_OPEN_TEST_RESPONSE_SUPPRESS: u8 = 2;
 #[cfg(test)]
-include!("tests/control_failure_tests.rs");
+include!("../../../tests/networks/tcp/control_failure_tests.rs");
 
 #[cfg(test)]
 struct ReverseOpenTestControl {
