@@ -64,6 +64,10 @@ mod control_failure_tests {
         }
 
         async fn with_heartbeat(interval: Duration) -> Self {
+            Self::with_timeouts(interval, Duration::from_secs(3)).await
+        }
+
+        async fn with_timeouts(interval: Duration, write_timeout: Duration) -> Self {
             let (control, control_peer) = tls_pair().await;
             let connector = TcpTunnelConnector {
                 cert_factory: Arc::new(X509IdentityCertFactory),
@@ -72,7 +76,7 @@ mod control_failure_tests {
                 remote_ep: Arc::new(Mutex::new(control.remote_ep)),
                 remote_id: control.remote_id.clone(),
                 remote_name: Some(control.remote_name.clone()),
-                timeout: Duration::from_secs(3),
+                timeout: write_timeout,
                 tunnel_id: TunnelId::from(81),
                 candidate_id: TunnelCandidateId::from(81),
             };
@@ -842,6 +846,105 @@ mod control_failure_tests {
             .expect("blocked control writer must not panic");
         assert_eq!(result.unwrap_err().code(), P2pErrorCode::Interrupted);
         drop(write_guard);
+    }
+
+    #[tokio::test]
+    async fn unit_control_write_timeout_does_not_wrap_mutex_wait() {
+        let fixture = Fixture::with_timeouts(
+            Duration::from_secs(3600),
+            Duration::from_millis(120),
+        ).await;
+        let write_guard = fixture.tunnel.control_write.lock().await;
+        let tunnel = fixture.tunnel.clone();
+        let mut sender = tokio::spawn(async move {
+            tunnel.send_control(&TcpControlCmd::Ping(PingCmd {
+                seq: 9,
+                send_time: Default::default(),
+            })).await
+        });
+        assert!(
+            timeout(Duration::from_millis(300), &mut sender).await.is_err(),
+            "waiting for the control write mutex must not be bounded by the write timeout"
+        );
+        drop(write_guard);
+        let result = timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("writer must finish after the mutex is released")
+            .expect("writer must not panic");
+        assert!(result.is_ok());
+        fixture.tunnel.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn integration_control_write_timeout_closes_tunnel_and_releases_lock() {
+        let fixture = Fixture::with_timeouts(
+            Duration::from_secs(3600),
+            Duration::from_millis(120),
+        ).await;
+        socket2::SockRef::from(fixture.control_peer.stream.get_ref().0)
+            .set_recv_buffer_size(4096).unwrap();
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        for _ in 0..1024 {
+            let command = TcpControlCmd::Data(TcpControlData { payload: vec![0x81; 32768] });
+            match fixture.tunnel.send_control(&command).await {
+                Ok(()) => {}
+                Err(err) => {
+                    assert_eq!(err.code(), P2pErrorCode::Timeout);
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        assert!(timed_out, "blocked control write must time out");
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(fixture.tunnel.state.lock().unwrap().phase, LocalTunnelPhase::Error);
+        assert!(fixture.tunnel.is_control_closed());
+        assert!(timeout(
+            Duration::from_secs(1),
+            fixture.tunnel.control_write.lock(),
+        ).await.is_ok(), "control write mutex must be released via RAII");
+        assert_eq!(
+            fixture.tunnel.send_ping().await.unwrap_err().code(),
+            P2pErrorCode::Interrupted
+        );
+    }
+
+    #[tokio::test]
+    async fn integration_control_data_write_timeout_closes_tunnel_and_releases_lock() {
+        let fixture = Fixture::with_timeouts(
+            Duration::from_secs(3600),
+            Duration::from_millis(120),
+        ).await;
+        socket2::SockRef::from(fixture.control_peer.stream.get_ref().0)
+            .set_recv_buffer_size(4096).unwrap();
+        let sender = TcpControlDataSender {
+            control_write: fixture.tunnel.control_write.clone(),
+            tunnel: Arc::downgrade(&fixture.tunnel),
+            write_timeout: Duration::from_millis(120),
+        };
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        for _ in 0..1024 {
+            match sender.send(vec![0x81; 32768]).await {
+                Ok(()) => {}
+                Err(err) => {
+                    assert_eq!(err.code(), P2pErrorCode::Timeout);
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        assert!(timed_out, "blocked control data write must time out");
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(fixture.tunnel.state.lock().unwrap().phase, LocalTunnelPhase::Error);
+        assert!(fixture.tunnel.is_control_closed());
+        assert!(timeout(
+            Duration::from_secs(1),
+            fixture.tunnel.control_write.lock(),
+        ).await.is_ok(), "control write mutex must be released via RAII");
     }
 
     #[tokio::test]

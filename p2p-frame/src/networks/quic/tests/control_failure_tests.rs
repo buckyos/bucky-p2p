@@ -14,10 +14,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::new_with(None, COMMAND_REQUEST_TIMEOUT).await
+    }
+
+    async fn new_with(server_stream_window: Option<u32>, command_write_timeout: Duration) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate = certified.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-        let server_config = quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+        let mut server_config = quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+        if let Some(window) = server_stream_window {
+            let mut transport = quinn::TransportConfig::default();
+            transport.stream_receive_window(quinn::VarInt::from_u32(window));
+            server_config.transport_config(Arc::new(transport));
+        }
         let server_endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
@@ -40,7 +49,8 @@ impl Fixture {
         let tunnel = QuicTunnel::new_inner(client, TunnelId::from(81), TunnelCandidateId::from(81),
             TunnelForm::Active, false, P2pId::default(), P2pId::default(),
             Endpoint::from((Protocol::Quic, client_endpoint.local_addr().unwrap())),
-            Endpoint::from((Protocol::Quic, remote)), command_read, command_write);
+            Endpoint::from((Protocol::Quic, remote)), command_read, command_write,
+            command_write_timeout);
         Self { _client_endpoint: client_endpoint, _server_endpoint: server_endpoint,
             tunnel, peer, peer_command_read, peer_command_write }
     }
@@ -134,4 +144,66 @@ async fn integration_command_failure_wakes_borrowed_data_io_after_success() {
     assert!(fixture.tunnel.send_command(TunnelPong { seq: 1, send_time: 0 }).await.is_err());
     assert!(timeout(Duration::from_secs(1), pending).await.unwrap().unwrap().is_err());
     assert!(write.write_all(b"stale-data").await.is_err());
+}
+
+#[tokio::test]
+async fn unit_command_write_timeout_does_not_wrap_mutex_wait() {
+    let fixture = Fixture::new_with(None, Duration::from_millis(120)).await;
+    let guard = fixture.tunnel.command_write.lock().await;
+    let tunnel = fixture.tunnel.clone();
+    let mut sender = tokio::spawn(async move {
+        tunnel.send_command(TunnelPing { seq: 7, send_time: 0 }).await
+    });
+    assert!(
+        timeout(Duration::from_millis(300), &mut sender).await.is_err(),
+        "waiting for the command write mutex must not be bounded by the write timeout"
+    );
+    drop(guard);
+    let result = timeout(Duration::from_secs(1), sender)
+        .await
+        .expect("command writer must finish after the mutex is released")
+        .expect("command writer must not panic");
+    assert!(result.is_ok());
+    fixture.tunnel.close_with_error(P2pErrorCode::Interrupted, "test complete".into());
+}
+
+#[tokio::test]
+async fn unit_command_write_timeout_closes_connection_and_releases_lock() {
+    let fixture = Fixture::new_with(Some(8), Duration::from_millis(120)).await;
+    let started = std::time::Instant::now();
+    let result = fixture.tunnel.send_command(TunnelPing { seq: 1, send_time: 0 }).await;
+    assert_eq!(result.unwrap_err().code(), P2pErrorCode::Timeout);
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(fixture.tunnel.closed.load(Ordering::SeqCst));
+    assert!(fixture.tunnel.socket.close_reason().is_some());
+    assert!(
+        timeout(Duration::from_secs(1), fixture.tunnel.command_write.lock()).await.is_ok(),
+        "command write mutex must be released via RAII"
+    );
+    let peer_closed = timeout(Duration::from_secs(1), fixture.peer.closed()).await.unwrap();
+    assert!(matches!(peer_closed, quinn::ConnectionError::ApplicationClosed(_)));
+    assert!(fixture.tunnel.send_command(TunnelPing { seq: 2, send_time: 0 }).await.is_err());
+}
+
+#[tokio::test]
+async fn dv_control_data_write_timeout_closes_whole_connection() {
+    let fixture = Fixture::new_with(Some(8), Duration::from_millis(120)).await;
+    let purpose = TunnelPurpose::from_value(&81u16).unwrap();
+    let started = std::time::Instant::now();
+    let err = match fixture.tunnel.control_streams.open(purpose).await {
+        Ok(_) => panic!("blocked control data write must time out"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), P2pErrorCode::Timeout);
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(fixture.tunnel.closed.load(Ordering::SeqCst));
+    assert!(fixture.tunnel.socket.close_reason().is_some());
+    assert!(
+        timeout(Duration::from_secs(1), fixture.tunnel.command_write.lock()).await.is_ok(),
+        "command write mutex must be released via RAII"
+    );
+    let peer_closed = timeout(Duration::from_secs(1), fixture.peer.closed()).await.unwrap();
+    assert!(matches!(peer_closed, quinn::ConnectionError::ApplicationClosed(_)));
 }

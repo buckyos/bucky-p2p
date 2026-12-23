@@ -28,14 +28,48 @@ const COMMAND_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct QuicControlDataSender {
     command_write: Arc<AsyncMutex<quinn::SendStream>>,
+    tunnel: Weak<QuicTunnel>,
+    write_timeout: Duration,
 }
 
 impl ControlDataSender for QuicControlDataSender {
     fn send(&self, payload: Vec<u8>) -> ControlDataSenderFuture {
         let command_write = self.command_write.clone();
+        let tunnel = self.tunnel.clone();
+        let write_timeout = self.write_timeout;
         Box::pin(async move {
-            let mut write = command_write.lock().await;
-            QuicTunnel::write_command(&mut *write, TunnelControlData { payload }).await
+            let result = {
+                let mut write = command_write.lock().await;
+                runtime::timeout(
+                    write_timeout,
+                    QuicTunnel::write_command(&mut *write, TunnelControlData { payload }),
+                )
+                .await
+            };
+            match result {
+                Ok(result) => {
+                    if let Err(err) = &result {
+                        if err.code() == P2pErrorCode::IoError {
+                            if let Some(tunnel) = tunnel.upgrade() {
+                                tunnel.close_with_error(
+                                    err.code(),
+                                    format!("quic control data send failed: {:?}", err),
+                                );
+                            }
+                        }
+                    }
+                    result
+                }
+                Err(_) => {
+                    if let Some(tunnel) = tunnel.upgrade() {
+                        tunnel.close_with_error(
+                            P2pErrorCode::Timeout,
+                            "quic control data write timeout".to_owned(),
+                        );
+                    }
+                    Err(p2p_err!(P2pErrorCode::Timeout, "quic control data write timeout"))
+                }
+            }
         })
     }
 }
@@ -178,6 +212,7 @@ pub(crate) struct QuicTunnel {
     local_ep: Endpoint,
     remote_ep: Endpoint,
     command_write: Arc<AsyncMutex<quinn::SendStream>>,
+    command_write_timeout: Duration,
     state: Mutex<QuicTunnelState>,
     activity: Arc<TunnelActivity>,
     self_weak: Weak<QuicTunnel>,
@@ -283,6 +318,7 @@ impl QuicTunnel {
             remote_ep,
             command_read,
             command_write,
+            COMMAND_REQUEST_TIMEOUT,
         );
         log::debug!("quic tunnel connect established {}", tunnel.log_ctx());
         Ok(tunnel)
@@ -331,6 +367,7 @@ impl QuicTunnel {
             remote_ep,
             command_read,
             command_write,
+            COMMAND_REQUEST_TIMEOUT,
         );
         log::debug!("quic tunnel accept established {}", tunnel.log_ctx());
         Ok(tunnel)
@@ -348,14 +385,9 @@ impl QuicTunnel {
         remote_ep: Endpoint,
         command_read: quinn::RecvStream,
         command_write: quinn::SendStream,
+        command_write_timeout: Duration,
     ) -> Arc<Self> {
         let command_write = Arc::new(AsyncMutex::new(command_write));
-        let control_streams = ControlStreamRuntime::new(
-            matches!(form, TunnelForm::Active | TunnelForm::Proxy),
-            Arc::new(QuicControlDataSender {
-                command_write: command_write.clone(),
-            }),
-        );
         let tunnel = Arc::new_cyclic(|weak| Self {
             socket,
             tunnel_id,
@@ -366,7 +398,8 @@ impl QuicTunnel {
             remote_id,
             local_ep,
             remote_ep,
-            command_write,
+            command_write: command_write.clone(),
+            command_write_timeout,
             state: Mutex::new(QuicTunnelState {
                 last_cmd_recv_at: Instant::now(),
                 last_pong_at: Instant::now(),
@@ -384,7 +417,14 @@ impl QuicTunnel {
             datagram_vports: RwLock::new(None),
             stream_callback: RwLock::new(None),
             datagram_callback: RwLock::new(None),
-            control_streams,
+            control_streams: ControlStreamRuntime::new(
+                matches!(form, TunnelForm::Active | TunnelForm::Proxy),
+                Arc::new(QuicControlDataSender {
+                    command_write,
+                    tunnel: weak.clone(),
+                    write_timeout: command_write_timeout,
+                }),
+            ),
         });
         Self::start_loops(tunnel.clone(), command_read);
         tunnel
@@ -506,10 +546,18 @@ impl QuicTunnel {
         let cmd = TunnelCommand::<T>::new(body)?;
         let result = {
             let mut write = self.command_write.lock().await;
-            write_tunnel_command(&mut *write, &cmd).await
+            match runtime::timeout(
+                self.command_write_timeout,
+                write_tunnel_command(&mut *write, &cmd),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(p2p_err!(P2pErrorCode::Timeout, "quic command write timeout")),
+            }
         };
         if let Err(err) = &result {
-            if err.code() == P2pErrorCode::IoError {
+            if matches!(err.code(), P2pErrorCode::IoError | P2pErrorCode::Timeout) {
                 self.close_with_error(err.code(), format!("quic command send failed: {:?}", err));
             }
         }

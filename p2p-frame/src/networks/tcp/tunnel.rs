@@ -39,18 +39,49 @@ const TCP_LOCAL_ID_HIGH_BIT: u32 = 1u32 << 31;
 
 struct TcpControlDataSender {
     control_write: Arc<AsyncMutex<runtime::WriteHalf<runtime::TlsStream<runtime::TcpStream>>>>,
+    tunnel: Weak<TcpTunnel>,
+    write_timeout: Duration,
 }
 
 impl ControlDataSender for TcpControlDataSender {
     fn send(&self, payload: Vec<u8>) -> ControlDataSenderFuture {
         let control_write = self.control_write.clone();
+        let tunnel = self.tunnel.clone();
+        let write_timeout = self.write_timeout;
         Box::pin(async move {
-            let mut write = control_write.lock().await;
-            write_raw_frame(
-                &mut *write,
-                &TcpControlCmd::Data(TcpControlData { payload }),
-            )
-            .await
+            let result = {
+                let mut write = control_write.lock().await;
+                runtime::timeout(
+                    write_timeout,
+                    write_raw_frame(
+                        &mut *write,
+                        &TcpControlCmd::Data(TcpControlData { payload }),
+                    ),
+                )
+                .await
+            };
+            match result {
+                Ok(result) => {
+                    if let Err(err) = &result {
+                        if err.code() == P2pErrorCode::IoError {
+                            if let Some(tunnel) = tunnel.upgrade() {
+                                let _ = tunnel
+                                    .close_impl(LocalTunnelPhase::Error, err.code())
+                                    .await;
+                            }
+                        }
+                    }
+                    result
+                }
+                Err(_) => {
+                    if let Some(tunnel) = tunnel.upgrade() {
+                        let _ = tunnel
+                            .close_impl(LocalTunnelPhase::Error, P2pErrorCode::Timeout)
+                            .await;
+                    }
+                    Err(p2p_err!(P2pErrorCode::Timeout, "tcp control data write timeout"))
+                }
+            }
         })
     }
 }
@@ -849,13 +880,8 @@ impl TcpTunnel {
     ) -> Arc<Self> {
         let (control_read, control_write) = runtime::split(control.stream);
         let control_write = Arc::new(AsyncMutex::new(control_write));
-        let control_streams = ControlStreamRuntime::new(
-            matches!(form, TunnelForm::Active | TunnelForm::Proxy),
-            Arc::new(TcpControlDataSender {
-                control_write: control_write.clone(),
-            }),
-        );
-        let tunnel = Arc::new(Self {
+        let write_timeout = connector.timeout;
+        let tunnel = Arc::new_cyclic(|weak| Self {
             tunnel_id,
             candidate_id,
             form,
@@ -864,7 +890,7 @@ impl TcpTunnel {
             remote_id: control.remote_id,
             local_ep: control.local_ep,
             remote_ep: control.remote_ep,
-            control_write,
+            control_write: control_write.clone(),
             connector,
             self_weak: Mutex::new(Weak::new()),
             state: Mutex::new(TcpTunnelState {
@@ -895,7 +921,14 @@ impl TcpTunnel {
             datagram_callback: std::sync::RwLock::new(None),
             datagram_first_listen_wait_state: AtomicU8::new(FIRST_LISTEN_WAIT_NOT_STARTED),
             datagram_vports_notify: Notify::new(),
-            control_streams,
+            control_streams: ControlStreamRuntime::new(
+                matches!(form, TunnelForm::Active | TunnelForm::Proxy),
+                Arc::new(TcpControlDataSender {
+                    control_write: control_write.clone(),
+                    tunnel: weak.clone(),
+                    write_timeout,
+                }),
+            ),
             heartbeat_interval,
             heartbeat_timeout,
             connected_notify: Notify::new(),
@@ -972,11 +1005,14 @@ impl TcpTunnel {
                 if self.is_control_closed() || self.state.lock().unwrap().phase == LocalTunnelPhase::Error {
                     return Err(p2p_err!(P2pErrorCode::Interrupted, "tcp control connection failed"));
                 }
-                write_raw_frame(&mut *write, cmd).await
+                match runtime::timeout(self.connector.timeout, write_raw_frame(&mut *write, cmd)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(p2p_err!(P2pErrorCode::Timeout, "tcp control write timeout")),
+                }
             } => result,
         };
         if let Err(err) = &result {
-            if err.code() == P2pErrorCode::IoError {
+            if matches!(err.code(), P2pErrorCode::IoError | P2pErrorCode::Timeout) {
                 let _ = self.close_impl(LocalTunnelPhase::Error, err.code()).await;
             }
         }
